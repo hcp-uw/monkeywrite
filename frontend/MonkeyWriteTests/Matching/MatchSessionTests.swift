@@ -173,4 +173,124 @@ final class MatchSessionTests: XCTestCase {
         XCTAssertEqual(session.passages.map(\.id), ["test"], "Reset goes back to the first passage")
         XCTAssertEqual(session.firstAttempt, [nil, nil, nil])
     }
+
+    // MARK: Word records (results graph)
+
+    private let start = Date(timeIntervalSinceReferenceDate: 500_000)
+
+    /// A written word finished `seconds` after `start`.
+    private func w(_ text: String, _ seconds: TimeInterval, ids: [UUID]? = nil, alternatives: [String] = []) -> WrittenWord {
+        var word = MT.word(text, alternatives: alternatives, ids: ids)
+        word.penEnd = start.addingTimeInterval(seconds)
+        return word
+    }
+
+    private func line(_ words: [WrittenWord], active: Int? = 0) -> WritingSnapshot {
+        MT.snapshot(words: [words], active: active)
+    }
+
+    /// The sum of `chars` over correct words is the correct chars behind wpm.
+    private func assertCharsInvariant(_ records: [WordRecord], _ session: MatchSession, reachedOnly: Bool = false,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        let correct = records.filter { $0.finalStatus == .correct }.map(\.chars).reduce(0, +)
+        XCTAssertEqual(correct, session.tally(reachedOnly: reachedOnly).correctChars, file: file, line: line)
+    }
+
+    func testWordRecordsKeepFirstAttemptTimesAndFixTimes() {
+        var session = MatchSession(passage: MT.passage("the dog sat on the mat"))
+        let settings = MT.settings()
+        _ = session.evaluate(line([w("the", 1), w("sat", 2)]), settings: settings)
+        XCTAssertNil(session.firstAttempts[1], "A transient skip records nothing")
+        _ = session.evaluate(line([w("the", 1), w("sat", 2), w("on", 3)]), settings: settings)
+        XCTAssertEqual(session.firstAttempts[1], .init(outcome: .missed, date: start.addingTimeInterval(2)),
+                       "The skip is dated by the settled word that showed it")
+        let done = session.evaluate(line([w("the", 1), w("sat", 2), w("on", 3), w("tha", 4), w("mat", 5)]), settings: settings)
+        XCTAssertTrue(done.isComplete)
+
+        var records = session.wordRecords(start: start, duration: 20)
+        XCTAssertEqual(records.map(\.word), ["the", "dog", "sat", "on", "the", "mat"])
+        XCTAssertEqual(records.map(\.chars), [4, 4, 4, 3, 4, 3])
+        XCTAssertEqual(records.map(\.firstAttempt), [.correct, .missed, .correct, .correct, .incorrect, .correct])
+        XCTAssertEqual(records.map(\.firstAttemptTime), [1, 2, 2, 3, 4, 5])
+        XCTAssertEqual(records.map(\.finalStatus), [.correct, .missed, .correct, .correct, .incorrect, .correct])
+        XCTAssertEqual(records.map(\.correctTime), [1, nil, 2, 3, nil, 5])
+        assertCharsInvariant(records, session)
+
+        // Both mistakes fixed later: first attempts keep their times.
+        _ = session.evaluate(line([w("the", 1), w("dog", 10), w("sat", 2), w("on", 3), w("the", 11), w("mat", 5)]),
+                             settings: settings)
+        records = session.wordRecords(start: start, duration: 20)
+        XCTAssertEqual(records.map(\.firstAttempt), [.correct, .missed, .correct, .correct, .incorrect, .correct])
+        XCTAssertEqual(records.map(\.firstAttemptTime), [1, 2, 2, 3, 4, 5])
+        XCTAssertEqual(records.map(\.finalStatus), Array(repeating: .correct, count: 6))
+        XCTAssertEqual(records.map(\.correctTime), [1, 10, 2, 3, 11, 5])
+        assertCharsInvariant(records, session)
+
+        // Clamped to the test.
+        records = session.wordRecords(start: start.addingTimeInterval(2), duration: 5)
+        XCTAssertEqual(records.map(\.firstAttemptTime), [0, 0, 0, 1, 2, 3])
+        XCTAssertEqual(records.map(\.correctTime), [0, 5, 0, 1, 5, 3])
+    }
+
+    func testWordRecordTimesOfMergedAndSplitWords() {
+        var session = MatchSession(passage: MT.passage("see you today end of the day"))
+        let s = session.evaluate(line([w("see", 1), w("you", 2), w("to", 3), w("day", 4), w("end", 5), w("ofthe", 6), w("day", 7)],
+                                      active: nil), settings: MT.settings())
+        XCTAssertTrue(s.isComplete)
+        let records = session.wordRecords(start: start, duration: 7)
+        XCTAssertEqual(records.map(\.finalStatus), Array(repeating: .correct, count: 7))
+        XCTAssertEqual(records.map(\.firstAttemptTime), [1, 2, 4, 5, 6, 6, 7], "A merge takes its later part's time")
+        XCTAssertEqual(records.map(\.correctTime), [1, 2, 4, 5, 6, 6, 7])
+    }
+
+    func testWordRecordsWithoutPenTimesFallBack() {
+        var session = MatchSession(passage: MT.passage("a b c"))
+        _ = session.evaluate(line([w("a", 1), MT.word("b"), MT.word("c")], active: nil), settings: MT.settings())
+        let records = session.wordRecords(start: start, duration: 3)
+        XCTAssertEqual(records.map(\.firstAttemptTime), [1, 1, 1], "Latest earlier known time")
+        XCTAssertEqual(records.map(\.correctTime), [1, 1, 1])
+    }
+
+    func testVisionUpgradeKeepsTheFirstAttemptTime() {
+        let ids = [UUID()]
+        var session = MatchSession(passage: MT.passage("the cat sat on"))
+        let on = MT.settings(vision: true)
+        _ = session.evaluate(line([w("the", 1), w("cot", 2, ids: ids), w("sat", 3), w("o", 4)]), settings: on)
+        XCTAssertEqual(session.firstAttempts[1], .init(outcome: .incorrect, date: start.addingTimeInterval(2)))
+        _ = session.evaluate(line([w("the", 1), w("cot", 2, ids: ids, alternatives: ["cat"]), w("sat", 3), w("o", 4)]),
+                             settings: on)
+        XCTAssertEqual(session.firstAttempts[1], .init(outcome: .correct, date: start.addingTimeInterval(2)))
+        let record = session.wordRecords(start: start, duration: 10)[1]
+        XCTAssertEqual(record.firstAttempt, .correct)
+        XCTAssertEqual(record.firstAttemptTime, 2)
+        XCTAssertTrue(record.assisted)
+        XCTAssertEqual(record.finalStatus, .correct)
+        XCTAssertEqual(record.correctTime, 2)
+    }
+
+    func testWordRecordsAcrossAppendAndReset() {
+        var session = MatchSession(passage: MT.passage("the cat"))
+        let settings = MT.settings()
+        _ = session.evaluate(line([w("the", 1), w("cta", 2)], active: nil), settings: settings)
+        _ = session.evaluate(line([w("the", 1), w("cat", 3)]), settings: settings)
+        session.append(Passage(id: "next", text: "ran off now", source: "Next"))
+        _ = session.evaluate(MT.snapshot(words: [[w("the", 1), w("cat", 3)], [w("ran", 4), w("of", 5), w("no", 6)]],
+                                         active: 1), settings: settings)
+        let records = session.wordRecords(start: start, duration: 60, reachedOnly: true)
+        XCTAssertEqual(records.map(\.word), ["the", "cat", "ran", "off", "now"])
+        XCTAssertEqual(records.map(\.chars), [4, 4, 4, 4, 3], "\"cat\" is followed by a space once a passage follows")
+        XCTAssertEqual(records.map(\.firstAttempt), [.correct, .incorrect, .correct, .incorrect, nil])
+        XCTAssertEqual(records.map(\.firstAttemptTime), [1, 2, 4, 5, nil])
+        XCTAssertEqual(records.map(\.finalStatus), [.correct, .correct, .correct, .incorrect, .incorrect],
+                       "The open word counts as written")
+        XCTAssertEqual(records.map(\.correctTime), [1, 3, 4, nil, nil])
+        assertCharsInvariant(records, session, reachedOnly: true)
+
+        let saved = session
+        session.reset()
+        XCTAssertEqual(session.firstAttempts, [nil, nil])
+        XCTAssertEqual(session.wordRecords(start: start, duration: 60).map(\.firstAttempt), [nil, nil])
+        XCTAssertEqual(saved.wordRecords(start: start, duration: 60, reachedOnly: true), records,
+                       "A saved copy keeps its history")
+    }
 }

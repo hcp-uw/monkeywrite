@@ -25,6 +25,10 @@ import SwiftUI
 ///   stroke end of the whole drawing when it is submitted). So recognition
 ///   latency never counts: the clock stops when the pen lifted, not when the
 ///   analyzer finished.
+/// - Words: every recognized word carries its pen end (`WrittenWord.penEnd`,
+///   set from the job's strokes when the line's result arrives), so the
+///   session records first attempts in pen time too; `finish` turns them
+///   into `TestResult.words`.
 ///
 /// Reset is undoable: the test state at the reset is saved, the paper is
 /// emptied, and undoing the reset (before any new stroke) restores both the
@@ -436,7 +440,8 @@ final class RoundModel: ObservableObject {
         return created
     }
 
-    private func lineRecognized(_ line: WrittenLine, for job: LineJob) {
+    private func lineRecognized(_ recognized: WrittenLine, for job: LineJob) {
+        let line = Self.withPenEnds(recognized, strokes: job.strokes)
         if recognitionCache.count >= Self.recognitionCacheLimit { recognitionCache = [:] }
         recognitionCache[LineKey(line: job.lineIndex, signature: job.signature)] = line
         guard result == nil, var entry = entries[job.lineIndex] else { return }
@@ -542,16 +547,22 @@ final class RoundModel: ObservableObject {
     // MARK: Finish
 
     private func finish() {
+        var finished: TestResult
+        let start: Date
         if let timeLimit {
-            result = session.tally(reachedOnly: true).result(
+            start = startDate ?? now()
+            finished = session.tally(reachedOnly: true).result(
                 passage: passage, mode: mode, duration: timeLimit,
                 passagesCompleted: session.passagesCompleted, settings: settings)
         } else {
             let end = entries.values.compactMap { $0.result?.basisEnd }.max()
                 ?? Self.latestStrokeEnd(canvas.drawing.strokes) ?? now()
-            let start = startDate ?? end
-            result = session.result(duration: end.timeIntervalSince(start), mode: mode, settings: settings)
+            start = startDate ?? end
+            finished = session.result(duration: end.timeIntervalSince(start), mode: mode, settings: settings)
         }
+        finished.words = session.wordRecords(start: start, duration: finished.duration,
+                                             reachedOnly: timeLimit != nil)
+        result = finished
         canvas.isWritingEnabled = false
         for pipeline in pipelines.values { pipeline.barrier(showing: .idle) }
         cancelVision()
@@ -564,6 +575,21 @@ final class RoundModel: ObservableObject {
 
     static func latestStrokeEnd(_ strokes: [PKStroke]) -> Date? {
         strokes.lazy.map(strokeEnd).max()
+    }
+
+    /// `line` with each word's `penEnd`: the latest end of its strokes among
+    /// `strokes` (the strokes it was recognized from), or of all of them when
+    /// the word's strokes are unknown.
+    static func withPenEnds(_ line: WrittenLine, strokes: [PKStroke]) -> WrittenLine {
+        var ends: [UUID: Date] = [:]
+        ends.reserveCapacity(strokes.count)
+        for stroke in strokes { ends[stroke.id] = strokeEnd(stroke) }
+        let lineEnd = ends.values.max()
+        var line = line
+        for w in line.words.indices {
+            line.words[w].penEnd = line.words[w].strokeIDs.lazy.compactMap { ends[$0] }.max() ?? lineEnd
+        }
+        return line
     }
 
     // MARK: Settings

@@ -1,4 +1,5 @@
 import PencilKit
+import SwiftData
 import SwiftUI
 import XCTest
 @testable import MonkeyWrite
@@ -34,6 +35,7 @@ final class SinglePlayerSnapshotTests: XCTestCase {
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
+        .modelContainer(ResultStore.inMemoryContainer())
         window.rootViewController = UIHostingController(rootView: root)
         window.isHidden = false
         return window

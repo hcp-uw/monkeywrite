@@ -80,6 +80,11 @@ struct MatchEvaluation: Equatable, Sendable {
     /// Per passage word: the single written word aligned to it by match or
     /// substitution, if any.
     var soleWritten: [WrittenWord?]
+    /// Per passage word: when the written content aligned to it was finished
+    /// (the latest `penEnd` of its written words). A word with no letters
+    /// that is correct because a later word was reached takes the time of
+    /// the nearest such word. Nil if nothing is aligned or no time is known.
+    var penEnds: [Date?]
 }
 
 /// Pure, stateless evaluation of a snapshot against a passage.
@@ -177,6 +182,7 @@ enum MatchEvaluator {
         var outcomes = [WordOutcome](repeating: .pending, count: count)
         var settled = [Bool](repeating: false, count: count)
         var sole = [WrittenWord?](repeating: nil, count: count)
+        var penEnds = [Date?](repeating: nil, count: count)
         var isOpenWord = [Bool](repeating: false, count: count)
         var needingVision: [[UUID]] = []
         var visionSeen = Set<Int>()
@@ -189,6 +195,8 @@ enum MatchEvaluator {
                 let open = a.entries.contains { entries[$0].isOpen }
                 let written = a.single ? entries[a.entries[0]].word : nil
                 sole[j] = written
+                penEnds[j] = a.entries.count == 1 ? entries[a.entries[0]].word.penEnd
+                    : a.entries.lazy.compactMap { entries[$0].word.penEnd }.max()
                 var outcome: WordOutcome = a.key == pKey ? .correct : .incorrect
                 if outcome == .incorrect, settings.visionLeniency, let written,
                    written.alternatives.prefix(limit).contains(where: { MatchKey.key($0) == pKey }) {
@@ -251,15 +259,18 @@ enum MatchEvaluator {
         // optional, so they are correct once a later word is reached (or the
         // test is complete), pending otherwise.
         var laterReached = complete
+        var laterEnd: Date?
         for j in stride(from: count - 1, through: 0, by: -1) {
             if passage.keys[j].isEmpty {
                 if laterReached {
                     outcomes[j] = .correct
                     settled[j] = true
+                    penEnds[j] = laterEnd
                     words[j] = WordMatch(status: .correct, chars: Array(repeating: .correct, count: passage.letterIndex[j].count))
                 }
             } else if outcomes[j] != .pending {
                 laterReached = true
+                if let end = penEnds[j] { laterEnd = end }
             }
         }
 
@@ -299,6 +310,6 @@ enum MatchEvaluator {
 
         let state = MatchState(words: words, cursorWordIndex: cursor, isComplete: complete,
                                wordsNeedingVision: needingVision)
-        return MatchEvaluation(state: state, outcomes: outcomes, settled: settled, soleWritten: sole)
+        return MatchEvaluation(state: state, outcomes: outcomes, settled: settled, soleWritten: sole, penEnds: penEnds)
     }
 }

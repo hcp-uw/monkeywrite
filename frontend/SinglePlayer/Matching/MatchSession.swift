@@ -21,15 +21,30 @@ import Foundation
 ///   while the written word had no alternatives yet is upgraded to correct if
 ///   the same written word (same non-empty strokeIDs) later becomes correct
 ///   through its alternatives. If its alternatives arrive and do not help,
-///   the chance is gone.
+///   the chance is gone. The upgraded record keeps its original time.
+///
+/// Each record also keeps when it happened, in pen time (`WrittenWord.penEnd`
+/// of the snapshot's words, see `MatchEvaluation.penEnds`): for a written
+/// word, when the content aligned to it was finished; for a missed word, when
+/// the nearest later settled word was. The strokes of a wrong attempt are
+/// often erased later, so this cannot be reconstructed at the end.
+/// `wordRecords` turns the history and the latest evaluation into
+/// `TestResult.words`.
 struct MatchSession {
+    /// A passage word's first attempt.
+    struct FirstAttempt: Equatable, Sendable {
+        var outcome: FirstAttemptOutcome
+        /// Pen time of the record; nil if the snapshot had no times.
+        var date: Date?
+    }
+
     private(set) var passages: [Passage]
     private(set) var prepared: PreparedPassage
     /// Per passage: the end of its words in `prepared.words`.
     private(set) var passageEnds: [Int]
 
     /// Per passage word: nil until its first attempt is recorded.
-    private(set) var firstAttempt: [Bool?]
+    private(set) var firstAttempts: [FirstAttempt?]
     /// Per passage word: stroke IDs of a failed first attempt that Vision may
     /// still rescue.
     private var upgradeCandidate: [[UUID]?]
@@ -41,12 +56,16 @@ struct MatchSession {
         self.prepared = PreparedPassage(passage: passage)
         self.passageEnds = [prepared.words.count]
         self.cache = SubstitutionCache(passage: prepared)
-        self.firstAttempt = Array(repeating: nil, count: prepared.words.count)
+        self.firstAttempts = Array(repeating: nil, count: prepared.words.count)
         self.upgradeCandidate = Array(repeating: nil, count: prepared.words.count)
     }
 
     /// The passage the test started with.
     var passage: Passage { passages[0] }
+
+    /// Per passage word: whether its first attempt was correct, nil until
+    /// recorded.
+    var firstAttempt: [Bool?] { firstAttempts.map { $0.map { $0.outcome == .correct } } }
 
     /// Back to the first passage with no history.
     mutating func reset() {
@@ -54,7 +73,7 @@ struct MatchSession {
             self = MatchSession(passage: passage)
             return
         }
-        firstAttempt = Array(repeating: nil, count: prepared.words.count)
+        firstAttempts = Array(repeating: nil, count: prepared.words.count)
         upgradeCandidate = Array(repeating: nil, count: prepared.words.count)
         lastEvaluation = nil
     }
@@ -68,7 +87,7 @@ struct MatchSession {
         prepared = PreparedPassage(words: prepared.words + words)
         passageEnds.append(prepared.words.count)
         cache = SubstitutionCache(passage: prepared)
-        firstAttempt += Array(repeating: nil, count: words.count)
+        firstAttempts += Array(repeating: nil, count: words.count)
         upgradeCandidate += Array(repeating: nil, count: words.count)
         lastEvaluation = nil   // sized for the shorter text
     }
@@ -107,28 +126,32 @@ struct MatchSession {
             guard let ids = upgradeCandidate[j] else { continue }
             guard let written = eval.soleWritten[j], written.strokeIDs == ids,
                   !written.alternatives.isEmpty else { continue }
-            if eval.outcomes[j] == .assisted && settings.visionLeniency { firstAttempt[j] = true }
+            if eval.outcomes[j] == .assisted && settings.visionLeniency { firstAttempts[j]?.outcome = .correct }
             upgradeCandidate[j] = nil   // Vision has answered either way
         }
 
-        // Is some later passage word settled? (suffix scan)
-        var laterSettled = [Bool](repeating: false, count: count)
-        var seen = false
+        // Backwards, so whether some later passage word is settled (and the
+        // pen time of the nearest one that has a time) is known.
+        var laterSettled = false
+        var laterEnd: Date?
         for j in stride(from: count - 1, through: 0, by: -1) {
-            laterSettled[j] = seen
-            if eval.settled[j] && eval.outcomes[j] != .missed { seen = true }
-        }
-
-        for j in 0..<count where firstAttempt[j] == nil {
             let outcome = eval.outcomes[j]
-            if outcome == .missed {
-                if laterSettled[j] { firstAttempt[j] = false }
-            } else if eval.settled[j] && outcome != .pending {
-                firstAttempt[j] = outcome.isCorrect
-                if outcome == .incorrect, settings.visionLeniency, let w = eval.soleWritten[j],
-                   w.alternatives.isEmpty, !w.strokeIDs.isEmpty {
-                    upgradeCandidate[j] = w.strokeIDs
+            let settled = eval.settled[j]
+            if firstAttempts[j] == nil {
+                if outcome == .missed {
+                    if laterSettled { firstAttempts[j] = FirstAttempt(outcome: .missed, date: laterEnd) }
+                } else if settled && outcome != .pending {
+                    firstAttempts[j] = FirstAttempt(outcome: outcome.isCorrect ? .correct : .incorrect,
+                                                    date: eval.penEnds[j])
+                    if outcome == .incorrect, settings.visionLeniency, let w = eval.soleWritten[j],
+                       w.alternatives.isEmpty, !w.strokeIDs.isEmpty {
+                        upgradeCandidate[j] = w.strokeIDs
+                    }
                 }
+            }
+            if settled && outcome != .missed {
+                laterSettled = true
+                if let end = eval.penEnds[j] { laterEnd = end }
             }
         }
     }
@@ -143,20 +166,19 @@ struct MatchSession {
     /// last word with an outcome: a timed test counts only as far as it was
     /// written, not the untouched rest of its last passage.
     func tally(reachedOnly: Bool = false) -> WordTally {
-        let words = prepared.words
-        let count = words.count
-        let outcomes = lastEvaluation?.outcomes ?? Array(repeating: .pending, count: count)
-        let end = reachedOnly ? (outcomes.lastIndex { $0 != .pending } ?? -1) + 1 : count
+        let outcomes = self.outcomes
+        let end = countedWords(outcomes, reachedOnly: reachedOnly)
         var t = WordTally(words: end)
         for j in 0..<end {
-            let chars = words[j].count + (j < count - 1 ? 1 : 0)
+            let chars = self.chars(ofWord: j)
+            let firstAttempt = firstAttempts[j]?.outcome
             switch outcomes[j] {
             case .correct, .assisted:
                 t.correct += 1
                 t.correctChars += chars
                 t.rawChars += chars
                 if outcomes[j] == .assisted { t.assisted += 1 }
-                if firstAttempt[j] == false { t.corrected += 1 }
+                if firstAttempt != nil && firstAttempt != .correct { t.corrected += 1 }
             case .incorrect:
                 t.rawChars += chars
             case .missed:
@@ -164,9 +186,72 @@ struct MatchSession {
             case .pending:
                 break
             }
-            if firstAttempt[j] == true { t.firstAttemptCorrect += 1 }
+            if firstAttempt == .correct { t.firstAttemptCorrect += 1 }
         }
         return t
+    }
+
+    /// Outcomes of the latest evaluation (all pending before the first).
+    private var outcomes: [WordOutcome] {
+        lastEvaluation?.outcomes ?? Array(repeating: .pending, count: prepared.words.count)
+    }
+
+    /// How many words (from the first) results count; see `tally`.
+    private func countedWords(_ outcomes: [WordOutcome], reachedOnly: Bool) -> Int {
+        reachedOnly ? (outcomes.lastIndex { $0 != .pending } ?? -1) + 1 : outcomes.count
+    }
+
+    /// Characters word `j` counts for in WPM: its length plus the following
+    /// space, except after the last word of the text.
+    private func chars(ofWord j: Int) -> Int {
+        prepared.words[j].count + (j < prepared.words.count - 1 ? 1 : 0)
+    }
+
+    /// The words of `tally(reachedOnly:)`, one record each, from the history
+    /// and the latest evaluation. Times are seconds since `start`, clamped to
+    /// `0...duration`.
+    ///
+    /// `correctTime` is the pen time of the written content aligned to the
+    /// word in the latest evaluation (several written words: the latest of
+    /// them). When that is unknown it falls back to the first-attempt time,
+    /// then to the latest time known for an earlier word, then to 0; a
+    /// first-attempt record without a time falls back the same way. (Only
+    /// snapshots without pen times leave times unknown; the app always has
+    /// them.)
+    func wordRecords(start: Date, duration: TimeInterval, reachedOnly: Bool = false) -> [WordRecord] {
+        let outcomes = self.outcomes
+        let end = countedWords(outcomes, reachedOnly: reachedOnly)
+        let penEnds = lastEvaluation?.penEnds ?? []
+        let duration = max(0, duration)
+        func seconds(_ date: Date) -> TimeInterval { min(max(date.timeIntervalSince(start), 0), duration) }
+
+        var latestKnown: TimeInterval?   // latest time of the words so far
+        var records: [WordRecord] = []
+        records.reserveCapacity(end)
+        for j in 0..<end {
+            let outcome = outcomes[j]
+            let first = firstAttempts[j]
+            let fallback = latestKnown ?? 0
+            let firstTime = first.map { $0.date.map(seconds) ?? fallback }
+            let status: WordStatus
+            switch outcome {
+            case .correct, .assisted: status = .correct
+            case .incorrect: status = .incorrect
+            case .missed: status = .missed
+            case .pending: status = .pending
+            }
+            var correctTime: TimeInterval?
+            if outcome.isCorrect {
+                correctTime = (j < penEnds.count ? penEnds[j] : nil).map(seconds) ?? firstTime ?? fallback
+            }
+            if let t = firstTime { latestKnown = max(latestKnown ?? t, t) }
+            if let t = correctTime { latestKnown = max(latestKnown ?? t, t) }
+            records.append(WordRecord(
+                word: prepared.words[j], chars: chars(ofWord: j), firstAttempt: first?.outcome,
+                firstAttemptTime: firstTime, finalStatus: status, assisted: outcome == .assisted,
+                correctTime: correctTime))
+        }
+        return records
     }
 }
 

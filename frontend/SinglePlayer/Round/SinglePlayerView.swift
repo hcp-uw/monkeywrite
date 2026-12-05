@@ -1,3 +1,4 @@
+import SwiftData
 import SwiftUI
 import UIKit
 
@@ -9,6 +10,9 @@ struct SinglePlayerView: View {
     private let requestsLandscape: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.modelContext) private var modelContext
+    /// The personal-best outcome of the result on screen.
+    @State private var personalBest: PersonalBest?
 
     init() {
         self.init(model: RoundModel())
@@ -40,6 +44,16 @@ struct SinglePlayerView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        // Records each finished result once: the result only changes when a
+        // test finishes (nil -> result) or a new test starts (-> nil), not
+        // on re-renders.
+        .onChange(of: model.result) { old, new in
+            guard let new else { personalBest = nil; return }
+            guard new != old else { return }
+            withAnimation(.smooth) {
+                personalBest = ResultStore(context: modelContext).record(new)
+            }
+        }
         .onAppear { if requestsLandscape { OrientationRequest.landscape() } }
         .onDisappear { if requestsLandscape { OrientationRequest.all() } }
     }
@@ -112,13 +126,11 @@ struct SinglePlayerView: View {
 
     private func resultsOverlay(_ result: TestResult) -> some View {
         ZStack {
-            Theme.background.opacity(0.8)
+            Theme.background.opacity(0.92)
                 .ignoresSafeArea()
-                .allowsHitTesting(false)
-            ResultsCard(result: result,
+            ResultsView(result: result, personalBest: personalBest,
                         onRestart: { withAnimation(.smooth) { model.restart() } },
                         onNewPassage: { withAnimation(.smooth) { model.newPassage() } })
-                .padding(32)
                 .accessibilityAddTraits(.isModal)
         }
         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
@@ -185,6 +197,7 @@ enum OrientationRequest {
     NavigationStack {
         SinglePlayerView(model: RoundModel(defaults: nil), requestsLandscape: false)
     }
+    .modelContainer(ResultStore.inMemoryContainer())
     .preferredColorScheme(.dark)
     .tint(Theme.accent)
 }

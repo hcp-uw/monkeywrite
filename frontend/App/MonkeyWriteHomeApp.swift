@@ -1,3 +1,4 @@
+import SwiftData
 import SwiftUI
 
 @main
@@ -8,5 +9,7 @@ struct MonkeyWriteHomeApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }
+        // Finished results, for personal bests (see `ResultStore`).
+        .modelContainer(for: SavedResult.self)
     }
 }

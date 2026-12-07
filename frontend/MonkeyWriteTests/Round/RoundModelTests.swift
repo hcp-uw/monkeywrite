@@ -667,6 +667,133 @@ final class RoundModelTests: XCTestCase {
         XCTAssertEqual(r.duration, 60)
     }
 
+    // MARK: Word records (results graph)
+
+    /// Checks what holds for every result: times within the test, and the
+    /// chars of the correct words are the correct chars behind wpm.
+    private func assertRecordInvariants(_ r: TestResult, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(r.words.count, r.totalWords, file: file, line: line)
+        let correctChars = r.words.filter { $0.finalStatus == .correct }.map(\.chars).reduce(0, +)
+        XCTAssertEqual(Double(correctChars) / 5 / (r.duration / 60), r.wpm, accuracy: 1e-9, file: file, line: line)
+        XCTAssertEqual(r.words.filter { $0.finalStatus == .correct }.count, r.correctWords, file: file, line: line)
+        for w in r.words {
+            XCTAssertNotEqual(w.finalStatus, .open, file: file, line: line)
+            XCTAssertEqual(w.correctTime != nil, w.finalStatus == .correct, w.word, file: file, line: line)
+            for t in [w.firstAttemptTime, w.correctTime].compactMap({ $0 }) {
+                XCTAssertTrue((0...r.duration).contains(t), "\(w.word): \(t)", file: file, line: line)
+            }
+        }
+    }
+
+    func testWordRecordTimesAreStrokeEndsNotRecognitionTimes() async throws {
+        let (_, fast) = await finishPassage(delay: .zero)
+        let (_, slow) = await finishPassage(delay: .milliseconds(250))
+        for result in [fast, slow] {
+            let r = try XCTUnwrap(result)
+            assertRecordInvariants(r)
+            // Stroke i starts i seconds after the first one and lasts 0.5 s.
+            XCTAssertEqual(r.words.map(\.word), ["the", "quick", "brown", "fox", "jumps", "over"])
+            XCTAssertEqual(r.words.map(\.chars), [4, 6, 6, 4, 6, 4])
+            XCTAssertEqual(r.words.map(\.firstAttempt), Array(repeating: .correct, count: 6))
+            for (i, w) in r.words.enumerated() {
+                XCTAssertEqual(try XCTUnwrap(w.firstAttemptTime), Double(i) + 0.5, accuracy: 1e-6)
+                XCTAssertEqual(try XCTUnwrap(w.correctTime), Double(i) + 0.5, accuracy: 1e-6)
+            }
+            XCTAssertEqual(try XCTUnwrap(r.words.last?.correctTime), r.duration, accuracy: 1e-6)
+        }
+    }
+
+    func testAWrongWordRewrittenLaterKeepsItsFirstAttemptTime() async throws {
+        let h = RoundHarness()
+        let words = h.write([(0, 0, "the"), (0, 1, "qick"), (1, 0, "brown")])   // ends 0.5, 1.5, 2.5
+        await h.model.waitForAnalysis()
+        h.erase([words[1]])
+        h.write(line: 0, slot: 1, "quick")                                      // 3.5
+        h.write([(1, 1, "fox"), (1, 2, "jumps"), (1, 3, "over")])               // 4.5, 5.5, 6.5
+        await h.model.waitForAnalysis()
+        let r = try XCTUnwrap(h.model.result)
+        assertRecordInvariants(r)
+        XCTAssertEqual(r.duration, 6.5, accuracy: 1e-6)
+        let quick = r.words[1]
+        XCTAssertEqual(quick.firstAttempt, .incorrect)
+        XCTAssertEqual(try XCTUnwrap(quick.firstAttemptTime), 1.5, accuracy: 1e-6, "The erased attempt's time")
+        XCTAssertEqual(quick.finalStatus, .correct)
+        XCTAssertEqual(try XCTUnwrap(quick.correctTime), 3.5, accuracy: 1e-6, "When the fix was written")
+        XCTAssertEqual(try XCTUnwrap(r.words[2].correctTime), 2.5, accuracy: 1e-6)
+    }
+
+    func testAMissedWordIsDatedByTheWordThatShowedTheSkip() async throws {
+        let h = RoundHarness()
+        h.write([(0, 0, "the"), (0, 1, "brown"), (0, 2, "fox")])     // ends 0.5, 1.5, 2.5
+        await h.model.waitForAnalysis()
+        h.write([(0, 3, "jumps"), (0, 4, "over")])                   // 3.5, 4.5
+        await h.model.waitForAnalysis()
+        let r = try XCTUnwrap(h.model.result)
+        assertRecordInvariants(r)
+        XCTAssertEqual(r.missedWords, 1)
+        let quick = r.words[1]
+        XCTAssertEqual(quick.firstAttempt, .missed)
+        XCTAssertEqual(try XCTUnwrap(quick.firstAttemptTime), 1.5, accuracy: 1e-6, "\"brown\" settled and showed the skip")
+        XCTAssertEqual(quick.finalStatus, .missed)
+        XCTAssertNil(quick.correctTime)
+    }
+
+    func testTimedModeWordRecordsSpanTheAppendedPassage() async throws {
+        let h = RoundHarness(passage: RoundHarness.passages[1], mode: .oneMinute)   // "a lazy dog"
+        h.write([(0, 0, "a"), (0, 1, "lazy"), (0, 2, "dog")])                     // 0.5, 1.5, 2.5
+        await h.model.waitForAnalysis()
+        h.write([(1, 0, "the"), (1, 1, "brown"), (1, 2, "fxo")])                  // 3.5, 4.5, 5.5
+        await h.model.waitForAnalysis()
+        h.timer.fire()
+        await h.model.waitForTimer()
+        let r = try XCTUnwrap(h.model.result)
+        assertRecordInvariants(r)
+        XCTAssertEqual(r.words.map(\.word), ["a", "lazy", "dog", "the", "quick", "brown", "fox"])
+        XCTAssertEqual(r.words.map(\.chars), [2, 5, 4, 4, 6, 6, 4], "\"dog\" is followed by the next passage")
+        XCTAssertEqual(r.words.map(\.firstAttempt), [.correct, .correct, .correct, .correct, .missed, .correct, .incorrect])
+        XCTAssertEqual(r.words.map(\.finalStatus), [.correct, .correct, .correct, .correct, .missed, .correct, .incorrect])
+        let times = r.words.map { $0.firstAttemptTime ?? -1 }
+        for (t, expected) in zip(times, [0.5, 1.5, 2.5, 3.5, 4.5, 4.5, 5.5]) { XCTAssertEqual(t, expected, accuracy: 1e-6) }
+    }
+
+    func testUndoingAResetRestoresTheTimedHistory() async throws {
+        let h = RoundHarness()
+        let words = h.write([(0, 0, "the"), (0, 1, "qick"), (1, 0, "brown")])   // 0.5, 1.5, 2.5
+        await h.model.waitForAnalysis()
+        h.erase([words[1]])
+        h.write(line: 0, slot: 1, "quick")                                       // 3.5
+        await h.model.waitForAnalysis()
+        h.model.reset()
+        h.model.undo()
+        await h.model.waitForAnalysis()
+        h.write([(1, 1, "fox"), (1, 2, "jumps"), (1, 3, "over")])                // 4.5, 5.5, 6.5
+        await h.model.waitForAnalysis()
+        let r = try XCTUnwrap(h.model.result)
+        assertRecordInvariants(r)
+        // A fresh history would read the fixed word as a correct first attempt at 3.5.
+        XCTAssertEqual(r.words[1].firstAttempt, .incorrect)
+        XCTAssertEqual(try XCTUnwrap(r.words[1].firstAttemptTime), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(r.words[1].finalStatus, .correct)
+        XCTAssertEqual(try XCTUnwrap(r.words[1].correctTime), 3.5, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(r.words[0].firstAttemptTime), 0.5, accuracy: 1e-6)
+    }
+
+    func testVisionRescueKeepsTheFirstAttemptTime() async throws {
+        var settings = SinglePlayerSettings()
+        settings.visionLeniency = true
+        let h = RoundHarness(settings: settings)
+        await misread(h)                                            // the, qvick, brown: 0.5, 1.5, 2.5
+        h.write([(1, 1, "fox"), (1, 2, "jumps"), (1, 3, "over")])
+        await h.model.waitForAnalysis()
+        let r = try XCTUnwrap(h.model.result)
+        assertRecordInvariants(r)
+        let quick = r.words[1]
+        XCTAssertEqual(quick.firstAttempt, .correct)
+        XCTAssertTrue(quick.assisted)
+        XCTAssertEqual(try XCTUnwrap(quick.firstAttemptTime), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(quick.correctTime), 1.5, accuracy: 1e-6)
+    }
+
     // MARK: Performance
 
     func testEvaluatePathPerformance() async {

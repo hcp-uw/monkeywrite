@@ -111,6 +111,10 @@ struct WrittenWord: Equatable, Sendable {
     /// Ranked alternative readings (Vision OCR top candidates), best first.
     /// Empty unless Vision leniency ran for this word.
     var alternatives: [String] = []
+    /// When the pencil lifted from the word: the latest end of its strokes
+    /// (of its line's strokes if `strokeIDs` is empty). Nil if unknown.
+    /// Feeds the first-attempt and correct times of `TestResult.words`.
+    var penEnd: Date? = nil
 }
 
 /// The recognized content of one paper line.
@@ -208,6 +212,42 @@ struct TestResult: Equatable, Sendable {
     /// Passages whose last word was written correctly (at most 1 in passage mode).
     var passagesCompleted: Int
     var visionLeniencyEnabled: Bool
+    /// One record per counted passage word (the same words as `totalWords`,
+    /// in order): what happened to it and when. Feeds the results graph.
+    var words: [WordRecord] = []
+}
+
+/// How a passage word's first attempt went (see `MatchSession`).
+enum FirstAttemptOutcome: Equatable, Sendable {
+    case correct
+    case incorrect
+    /// Skipped: a later word was settled before this one was written.
+    case missed
+}
+
+/// One passage word in a finished test. Times are seconds since the test's
+/// start (`TestResult.duration` is the end) and always pen times — when the
+/// pencil lifted — never recognition times.
+struct WordRecord: Equatable, Sendable {
+    /// The passage word, as displayed.
+    var word: String
+    /// Characters it counts for in WPM: its length plus one for the following
+    /// space (except after the last word of the text), like `WordTally`.
+    var chars: Int
+    /// Nil if no first attempt was recorded (never reached).
+    var firstAttempt: FirstAttemptOutcome?
+    /// When the first attempt was recorded: the end of the last stroke of
+    /// the written word aligned to it; for a missed word, the end of the
+    /// later word whose settling showed the skip.
+    var firstAttemptTime: TimeInterval?
+    /// The word's status in the final evaluation: .correct, .incorrect,
+    /// .missed or .pending (never .open).
+    var finalStatus: WordStatus
+    /// Correct only thanks to Vision leniency.
+    var assisted: Bool = false
+    /// For a word that is correct in the end: the end of the last stroke of
+    /// the written word that made it correct. Nil otherwise.
+    var correctTime: TimeInterval?
 }
 
 // MARK: - Settings
